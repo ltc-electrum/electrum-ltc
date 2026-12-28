@@ -24,6 +24,7 @@ block_cipher = None
 
 # see https://github.com/pyinstaller/pyinstaller/issues/2005
 hiddenimports = []
+hiddenimports += collect_submodules('pkg_resources')  # workaround for https://github.com/pypa/setuptools/issues/1963
 hiddenimports += collect_submodules(f"{PYPKG}.plugins")
 
 
@@ -76,7 +77,6 @@ excludes = [
     "PyQt6.QtWebSockets",
     "PyQt6.QtXml",
     # "PyQt6.QtNetwork",  # needed by QtMultimedia. kinda weird but ok.
-    "pkg_resources",
 ]
 
 # We don't put these files in to actually include them in the script but to make the Analysis method scan them for imports
@@ -105,11 +105,6 @@ for d in a.datas:
         a.datas.remove(d)
         break
 
-for d in a.datas:
-    if 'www/pay' in d[0]:
-        a.datas.remove(d)
-        break
-
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
@@ -123,6 +118,7 @@ exe = EXE(
     upx=True,
     icon=ICONS_FILE,
     console=False,
+    target_arch='x86_64',  # TODO investigate building 'universal2'
 )
 
 app = BUNDLE(
