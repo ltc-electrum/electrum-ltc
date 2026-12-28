@@ -364,7 +364,9 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         self.logger.debug('do_clear')
         self.lock_fields(lock_recipient=False, lock_amount=False, lock_max=True, lock_description=False)
         self.max_button.setChecked(False)
+        self.set_paytomany(False)
         self.payto_e.do_clear()
+        self.spinner.setVisible(False)
         for w in [self.comment_e, self.comment_label]:
             w.setVisible(False)
         for w in [self.message_e, self.amount_e, self.fiat_send_e, self.comment_e]:
@@ -411,6 +413,12 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         pi = self.payto_e.payment_identifier
 
         self.clear_button.setEnabled(True)
+
+        if pi is None:  # the recipient is being edited, PayToEdit sets the payment identifier later
+            self.save_button.setEnabled(False)
+            self.send_button.setEnabled(False)
+            self.max_button.setEnabled(False)
+            return
 
         if pi.is_multiline():
             self.lock_fields(lock_recipient=False, lock_amount=True, lock_max=True, lock_description=False)
@@ -481,8 +489,11 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         return pi.is_valid() and not pi.is_error() and (self.wallet.has_lightning() or pi.is_onchain())
 
     def _handle_payment_identifier(self):
+        self.spinner.setVisible(False)  # resolve for previous PI is stale now
         self.update_fields()
 
+        if self.payto_e.payment_identifier is None:
+            return
         if not self.payto_e.payment_identifier.is_valid():
             self.logger.debug(f'PI error: {self.payto_e.payment_identifier.error}')
             return
@@ -833,9 +844,12 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         WaitingDialog(self, _('Broadcasting transaction...'),
                       broadcast_thread, broadcast_done, self.window.on_error)
 
-    def toggle_paytomany(self):
-        self.payto_e.toggle_paytomany()
-        if self.payto_e.is_paytomany():
+    def toggle_paytomany(self) -> None:
+        self.set_paytomany(not self.payto_e.is_paytomany())
+
+    def set_paytomany(self, b: bool) -> None:
+        if b:
+            self.payto_e.set_paytomany(True)
             message = '\n'.join([
                 _('Enter a list of outputs in the \'Pay to\' field.'),
                 _('One output per line.'),
@@ -846,8 +860,11 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
             self.payto_label.setAlignment(Qt.AlignmentFlag.AlignTop)
             self.payto_label.setText(_('Pay to many'))
         else:
+            self.payto_e.set_paytomany(False)
             self.payto_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
             self.payto_label.setText(_('Pay to'))
+        # set menu
+        self.paytomany_menu.setChecked(b)
 
     def payto_contacts(self, labels):
         paytos = [self.window.get_contact_payto(label) for label in labels]

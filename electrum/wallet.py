@@ -27,6 +27,7 @@
 #   - Multisig_Wallet: several HD keystores, M-of-N OP_CHECKMULTISIG scripts
 
 import os
+import bisect
 import random
 import time
 import copy
@@ -61,9 +62,7 @@ from .util import (
     event_listener, is_hex_str,
     DeepCopyableFunc, partition,
 )
-from .bitcoin import (
-    COIN, is_address, is_mweb_address, is_minikey, relayfee, dust_threshold, DummyAddress, DummyAddressUsedInTxException, construct_witness,
-)
+from .bitcoin import COIN, is_address, is_mweb_address, is_minikey, relayfee, dust_threshold, DummyAddress, DummyAddressUsedInTxException
 from .keystore import (
     Cupcake_KeyStore,
     load_keystore, Hardware_KeyStore, KeyStore, KeyStoreWithMPK, AddressIndexGeneric, CannotDerivePubkey
@@ -74,9 +73,8 @@ from .stored_dict import StorageEncryptionVersion
 from .storage import  WalletStorage
 from .wallet_db import WalletDB
 from .transaction import (
-    Transaction, TxInput, TxOutput, PartialTransaction, PartialTxInput, PartialTxOutput, TxOutpoint, Sighash,
-    script_GetOp, SighashCache,
     tx_from_any,
+    Transaction, TxInput, TxOutput, PartialTransaction, PartialTxInput, PartialTxOutput, TxOutpoint, Sighash
 )
 from .blockchain import hash_header
 from .interface import RequestTimedOut
@@ -91,7 +89,7 @@ from .mnemonic import Mnemonic
 from .lnworker import LNWallet
 from .lnutil import MIN_FUNDING_SAT, RECEIVED, SENT
 from .lntransport import extract_nodeid
-from .descriptor import Descriptor, MissingSolutionPiece
+from .descriptor import Descriptor
 from .txbatcher import TxBatcher
 from .submarine_swaps import MIN_SWAP_AMOUNT_SAT
 from . import mwebd
@@ -135,7 +133,7 @@ async def _append_utxos_to_inputs(
         prevout = TxOutpoint.from_str(prevout_str)
         txin = PartialTxInput(prevout=prevout)
         txin.utxo = prev_tx
-        txin.block_height = int(item['height'])
+        txin.block_height = int(item['height'])  # trusts the server, no SPV
         txin.script_descriptor = script_descriptor
         inputs.append(txin)
 
@@ -438,13 +436,11 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self.network = None
         self._async_lock = asyncio.Lock()
         self._pending_event_adb_set_up_to_date = False
-        self.adb = AddressSynchronizer(
-            db, config, verify_txins=self._verify_txin_signatures, name=self.diagnostic_name())
+        self.adb = AddressSynchronizer(db, config, name=self.diagnostic_name())
         for addr in self.get_addresses():
             self.adb.add_address(addr)
         self.lock = self.adb.lock
         self._last_full_history = None
-        self._tx_parents_cache = {}
         self._paid_invoice_keys_cache = set()  # type: Set[str]
         self._coin_price_cache = {}
         self._default_labels = {}
@@ -650,7 +646,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     def clear_tx_parents_cache(self):
         with self.lock:
-            self._tx_parents_cache.clear()
             self._num_parents.clear()
             self._last_full_history = None
 
@@ -816,34 +811,42 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def is_deterministic(self) -> bool:
         return self.keystore.is_deterministic()
 
-    def _set_label(self, key: str, value: Optional[str]) -> None:
+    def _normalize_label(self, text):
+        # FIXME: shall we escape html here?
+        return text.replace("\n", " ") if text else None
+
+    def _set_label(self, key: str, value: Optional[str]) -> bool:
+        """update label without triggering set_label hook"""
+        changed = False
+        if not key:
+            return False
+        value = self._normalize_label(value)
         with self.lock:
+            old = self._labels.get(key)
             if value is None:
-                self._labels.pop(key, None)
-            else:
+                if old is not None:
+                    self._labels.pop(key, None)
+                    changed = True
+            elif value != old:
                 self._labels[key] = value
+                changed = True
+        if changed:
+            util.trigger_callback('label_changed', self, key, value)
+        return changed
 
     def set_label(self, name: str, text: str | None = None) -> bool:
-        if not name:
-            return False
-        changed = False
-        with self.lock:
-            old_text = self._labels.get(name)
-            if text:
-                text = text.replace("\n", " ")
-                if old_text != text:
-                    self._labels[name] = text
-                    changed = True
-            else:
-                if old_text is not None:
-                    self._labels.pop(name)
-                    changed = True
-        if changed:
+        text = self._normalize_label(text)
+        if changed := self._set_label(name, text):
             run_hook('set_label', self, name, text)
         return changed
 
     def import_labels(self, path):
         data = read_json_file(path)
+        if not isinstance(data, dict) or any(
+            value is not None and not isinstance(value, str)
+            for value in data.values()
+        ):
+            raise FileImportFailed(_("Invalid label format"))
         for key, value in data.items():
             self.set_label(key, value)
 
@@ -1126,51 +1129,55 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     def get_tx_parents(self, txid: str) -> Dict[str, Tuple[List[str], List[str]]]:
         """
-        returns a flat dict:
-        txid -> list of parent txids
+        returns a flat dict, for txid and its ancestors in the wallet history:
+        txid -> (list of parent txids, list of uncle txids)
+        uncles are the txs that funded other coins of an input address,
+        if those coins were spent by a mined tx before txid (address reuse)
         """
+
+        def _get_spent_coins(addr_: str) -> Tuple[List[Tuple[int, int]], List[str]]:
+            """Returns the coins of addr that were spent by a mined tx, in the order they were spent:
+            the (height, txpos) of the spending txs, and the txids that funded the coins.
+            """
+            received, sent = self.adb.get_addr_io(addr_)
+            spends = sorted(
+                ((height, txpos), prevout_str.split(':')[0])
+                for prevout_str, (spending_txid, height, txpos) in sent.items()
+                if height > 0
+            )
+            return [key_ for key_, _ in spends], [txid_ for _, txid_ in spends]
+
         with self.lock:
             if self._last_full_history is None:
                 self._last_full_history = self.get_onchain_history()
-                # populate cache in chronological order (confirmed tx only)
-                # todo: get_full_history should return unconfirmed tx topologically sorted
-                for _txid, tx_item in self._last_full_history.items():
-                    if tx_item.tx_mined_status.height() > 0:
-                        self.get_tx_parents(_txid)
-
-            result = self._tx_parents_cache.get(txid, None)
-            if result is not None:
-                return result
-            result = {}   # type: Dict[str, Tuple[List[str], List[str]]]
-            parents = []  # type: List[str]
-            uncles = []   # type: List[str]
-            tx = self.adb.get_transaction(txid)
-            assert tx, f"cannot find {txid} in db"
-            for i, txin in enumerate(tx.inputs()):
-                _txid = txin.prevout.txid.hex()
-                parents.append(_txid)
-                # detect address reuse
-                addr = self.adb.get_txin_address(txin)
-                if addr is None:
+            result = {}  # type: Dict[str, Tuple[List[str], List[str]]]
+            spent_coins = {}  # addr -> _get_spent_coins(addr)
+            num_uncles = defaultdict(int)  # addr -> number of funding txs of spent_coins[addr] added to todo
+            todo = [txid]
+            while todo:
+                _txid = todo.pop()
+                if _txid in result:
                     continue
-                received, sent = self.adb.get_addr_io(addr)
-                if len(sent) > 1:
-                    my_txid, my_height, my_pos = sent[txin.prevout.to_str()]
-                    assert my_txid == txid
-                    for k, v in sent.items():
-                        if k != txin.prevout.to_str():
-                            reuse_txid, reuse_height, reuse_pos = v
-                            if reuse_height <= 0:  # exclude not-yet-mined (we need topological ordering)
-                                continue
-                            if (reuse_height, reuse_pos) < (my_height, my_pos):
-                                uncle_txid, uncle_index = k.split(':')
-                                uncles.append(uncle_txid)
-
-            self._tx_parents_cache[txid] = result
-            for _txid in parents + uncles:
-                if _txid in self._last_full_history.keys():
-                    result.update(self.get_tx_parents(_txid))
-            result[txid] = parents, uncles
+                tx = self.db.get_transaction(_txid)
+                assert tx, f"cannot find {_txid} in db"
+                tx_mined_info = self.adb.get_tx_height(_txid)
+                key = tx_mined_info.height(), tx_mined_info.txpos if tx_mined_info.txpos is not None else -1
+                parents = [txin.prevout.txid.hex() for txin in tx.inputs()]
+                uncles = []  # type: List[str]
+                for txin in tx.inputs():
+                    addr = self.adb.get_txin_address(txin)
+                    if addr is None:
+                        continue
+                    if addr not in spent_coins:
+                        spent_coins[addr] = _get_spent_coins(addr)
+                    keys, funding_txids = spent_coins[addr]
+                    n = bisect.bisect_left(keys, key)  # number of coins spent before _txid (0 if unmined)
+                    uncles += funding_txids[:n]
+                    # the uncles of earlier spends from addr are a prefix of these, add them to todo only once
+                    todo.extend(x for x in funding_txids[num_uncles[addr]:n] if x in self._last_full_history)
+                    num_uncles[addr] = max(num_uncles[addr], n)
+                result[_txid] = parents, uncles
+                todo.extend(x for x in parents if x in self._last_full_history and x not in result)
             return result
 
     def get_balance(self, **kwargs):
@@ -1227,8 +1234,19 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             confirmed_funding_only=confirmed_only,
             nonlocal_only=nonlocal_only,
         )
-        utxos = [utxo for utxo in utxos if not self.is_frozen_coin(utxo)]
+        held_coins = self.txbatcher.get_held_coins()
+        utxos = [utxo for utxo in utxos if not self.is_frozen_coin(utxo) and utxo.prevout not in held_coins]
         return utxos
+
+    def get_prevout_utxo(self, prevout: TxOutpoint) -> Optional[PartialTxInput]:
+        """Our unspent coin at prevout, even if it is not spendable."""
+        tx = self.db.get_transaction(prevout.txid.hex())
+        if not tx or prevout.out_idx >= len(tx.outputs()):
+            return None
+        address = tx.outputs()[prevout.out_idx].address
+        if not self.is_mine(address):
+            return None
+        return self.adb.get_addr_utxo(address).get(prevout)
 
     @abstractmethod
     def get_receiving_addresses(self, *, slice_start=None, slice_stop=None) -> Sequence[str]:
@@ -1818,7 +1836,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def get_label_for_address(self, addr: str) -> str:
         label = self._labels.get(addr) or ''
         if not label and (request := self.get_request_by_addr(addr)):
-            label = request.get_message()
+            label = request.get_message() or ''
         return label
 
     def set_default_label(self, key: str, value: str):
@@ -1871,6 +1889,18 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         #if not labels and self.lnworker and (label:= self.lnworker.get_label_for_txid(tx_hash)):
         #    labels.append(label)
         return ', '.join(labels)
+
+    def get_txids_with_label_derived_from(self, key: str) -> Set[str]:
+        """Returns the txids whose default label (see _get_default_label_for_txid)
+        can depend on the label of key, where key is an address or an outpoint.
+        """
+        if is_address(key):
+            return set(self.adb.get_address_history(key).keys())
+        if ':' in key:
+            txid, n = key.split(':', 1)
+            spender = self.db.get_spent_outpoint(txid, n)
+            return {txid, spender} if spender else {txid}
+        return set()
 
     def _get_default_label_for_rhash(self, rhash: str) -> str:
         req = self.get_request(rhash)
@@ -2103,8 +2133,10 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             coins: Optional[Sequence[PartialTxInput]] = None,
             outputs: List[PartialTxOutput],
             inputs: Optional[List[PartialTxInput]] = None,
+            num_pairs: int = 0,  # the first inputs and outputs are pairs, e.g. signed with SIGHASH_SINGLE
             fee_policy: FeePolicy,
             change_addr: str | None = None,
+            require_change: bool = False,  # the tx has a change output, even if use_change is disabled
             is_sweep: bool = False,  # used by Wallet_2fa subclass
             rbf: bool = True,
             BIP69_sort: Optional[bool] = True,
@@ -2114,12 +2146,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             locktime: Optional[int] = None,
             tx_version: Optional[int] = None,
             is_anchor_channel_opening: bool = False,
+            spend_ln_reserve: bool = False,  # for txs that LN_UTXO_RESERVE exists to fund, e.g. an anchor CPFP
     ) -> PartialTransaction:
         """Can raise NotEnoughFunds or NoDynamicFeeEstimates."""
 
         if coins is None:
             coins = self.get_spendable_coins()
-        if not inputs and not coins:  # any bitcoin tx must have at least 1 input by consensus
+        if not inputs and not coins and not base_tx:  # any bitcoin tx must have at least 1 input by consensus
             raise NotEnoughFunds()
         if any([c.already_has_some_signatures() for c in coins]):
             raise Exception("Some inputs already contain signatures!")
@@ -2142,6 +2175,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             if weight:
                 i_max_sum += weight
                 i_max.append((weight, i))
+        assert not num_pairs or not (BIP69_sort or merge_duplicate_outputs or i_max), "would misalign the pairs"
 
         for txin in coins:
             self.add_input_info(txin)
@@ -2180,8 +2214,9 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     lower_bound_feerate = int(base_feerate * size) + 1
                     lower_bound = max(lower_bound_feerate, lower_bound_relayfee)
                     return max(lower_bound, original_fee_estimator(size))
-                txi = base_tx.inputs() + list(inputs)
-                txo = list(filter(lambda o: not self.is_change(o.address), base_tx.outputs())) + list(outputs)
+                # new pairs first: the pairs of base_tx are first in base_tx, so they stay aligned too
+                txi = inputs[:num_pairs] + base_tx.inputs() + inputs[num_pairs:]
+                txo = outputs[:num_pairs] + list(filter(lambda o: not self.is_change(o.address), base_tx.outputs())) + outputs[num_pairs:]
                 old_change_addrs = [o.address for o in base_tx.outputs() if self.is_change(o.address)]
                 rbf_merge_txid = base_tx.txid()
             else:
@@ -2203,6 +2238,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 # output or a swap claim output), and not guaranteed when batching sweeps with payments.
                 if len(txo) == 0 or not all(self.is_mine(self.adb.get_txin_address(txin)) for txin in txi):
                     change_addrs = [self.get_new_sweep_address()]
+            if require_change:
+                change_addrs = change_addrs[0:1] or [self.get_new_sweep_address()]
             tx = coin_chooser.make_tx(
                 coins=coins,
                 inputs=txi,
@@ -2211,7 +2248,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 keystore=self.keystore,
                 fee_estimator_vb=fee_estimator,
                 dust_threshold=self.dust_threshold(),
-                BIP69_sort=BIP69_sort)
+                BIP69_sort=BIP69_sort,
+                require_change=require_change)
             if send_change_to_lightning and self.lnworker and self.lnworker.swap_manager.is_initialized.is_set():
                 sm = self.lnworker.swap_manager
                 change = tx.get_change_outputs()
@@ -2221,7 +2259,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     max_swap_amount = sm.client_max_amount_forward_swap() or 0
                     if min_swap_amount <= amount <= max_swap_amount:
                         tx.replace_output_address(change[0].address, DummyAddress.SWAP)
-            if self.should_keep_reserve_utxo(tx.inputs(), tx.outputs(), is_anchor_channel_opening):
+            if not spend_ln_reserve and self.should_keep_reserve_utxo(tx.inputs(), tx.outputs(), is_anchor_channel_opening):
                 raise NotEnoughFunds()
             self.logger.debug(f'coinchooser returned tx with {len(tx.inputs())} inputs and {len(tx.outputs())} outputs')
 
@@ -2255,7 +2293,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             to_distribute = input_amount - allocated_amount
             distribute_amount(to_distribute)
 
-            if self.should_keep_reserve_utxo(tx_inputs, outputs, is_anchor_channel_opening):
+            if not spend_ln_reserve and self.should_keep_reserve_utxo(tx_inputs, outputs, is_anchor_channel_opening):
                 # check if any input of the tx is == LN_UTXO_RESERVE, then we can just remove the input
                 reserve_sized_input = None
                 for tx_input in tx_inputs:
@@ -2281,6 +2319,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 fee = fee_estimator(tx.estimated_size())
                 distribute_amount(to_distribute - fee)
 
+            if not tx_inputs:
+                raise NotEnoughFunds()
             tx = PartialTransaction.from_io(list(tx_inputs), list(outputs))
             tx, fee = mwebd.create(tx, self.keystore, fee_estimator)
             if tx.inputs(): fee += fee_estimator(tx.estimated_size())
@@ -2288,6 +2328,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             tx = PartialTransaction.from_io(list(tx_inputs), list(outputs))
             tx, _ = mwebd.create(tx, self.keystore, fee_estimator)
 
+        assert tx.input_value() > 0, "any bitcoin tx must have at least 1 input by consensus"
         assert tx.output_value() > 0, "any bitcoin tx must have at least 1 output by consensus"
         if tx._original_tx: tx._fee_estimator = DeepCopyableFunc(fee_estimator)
         if locktime is None:
@@ -2693,52 +2734,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             return False
         return tx.is_rbf_enabled()
 
-    def _verify_txin_signatures(self, tx: Transaction, prev_txs: Mapping[int, Transaction]) -> bool:
-        if isinstance(tx, PartialTransaction):
-            tx = Transaction(tx.serialize())
-        ptx = PartialTransaction.from_tx(tx)
-        sighash_cache = SighashCache()
-        for txin_idx, prev_tx in prev_txs.items():
-            ptxin = ptx.inputs()[txin_idx]
-            prev_txout = prev_tx.outputs()[ptxin.prevout.out_idx]
-            ptxin.witness_utxo = prev_txout  # value and address, also if prev_tx is unsigned
-            ptxin.script_descriptor = self.get_script_descriptor_for_address(prev_txout.address)
-            if not ptxin.script_descriptor:
-                continue  # cannot verify, e.g. watch-only imported address
-            txin = tx.inputs()[txin_idx]
-            try:
-                items = txin.witness_elements() + [x[1] for x in script_GetOp(txin.script_sig or b'')]
-                sigs = [x for x in items if x and x[0] == 0x30 and 9 <= len(x) <= 73]
-                pubkeys = ptxin.pubkeys
-                if len(pubkeys) > 1:  # multisig: sigs are in script order
-                    script = ptxin.witness_script or ptxin.redeem_script
-                    pubkeys = [x[1] for x in script_GetOp(script) if x[1] in pubkeys]
-            except Exception:
-                return False
-            # like OP_CHECKMULTISIG: at most one verification per pubkey
-            sigs_iter = iter(sigs)
-            sig = next(sigs_iter, None)
-            for pubkey in pubkeys:
-                if sig is None:
-                    break
-                try:
-                    is_valid = ptx.verify_sig_for_txin(
-                        txin_index=txin_idx, pubkey_bytes=pubkey, sig=sig, sighash_cache=sighash_cache)
-                except Exception:
-                    is_valid = False
-                if is_valid:
-                    ptxin.sigs_ecdsa[pubkey] = sig
-                    sig = next(sigs_iter, None)
-            # the scriptSig and witness must be exactly what we would produce
-            try:
-                script_sig = Transaction.input_script(ptxin)
-                witness = Transaction.serialize_witness(ptxin)
-            except MissingSolutionPiece:
-                return False
-            if script_sig != (txin.script_sig or b'') or witness != (txin.witness or construct_witness([])):
-                return False
-        return True
-
     def cpfp(self, tx: Transaction, fee: int) -> Optional[PartialTransaction]:
         assert tx
         txid = tx.txid()
@@ -2881,9 +2876,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         That is, network requests are *not* done to fetch missing prev txs!
         For that, use txin.add_info_from_network.
         """
-        # note: we add input utxos regardless of is_mine
+        # note: we add input utxos and their mined info regardless of is_mine
+        prev_txid = txin.prevout.txid.hex()
+        prev_tx = self.db.get_transaction(prev_txid)
         if txin.utxo is None:
-            txin.utxo = self.db.get_transaction(txin.prevout.txid.hex())
+            txin.utxo = prev_tx
+        if prev_tx:  # otherwise we know nothing
+            txin.set_mined_info(self.adb.get_tx_height(prev_txid))
         if not isinstance(txin, PartialTxInput):
             return
         address = self.adb.get_txin_address(txin)
@@ -2897,7 +2896,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             txin.script_descriptor = desc
         txin.is_mine = True
         self._add_txinout_derivation_info(txin, address, only_der_suffix=only_der_suffix)
-        txin.set_mined_info(self.adb.get_tx_height(txin.prevout.txid.hex()))
         if is_mweb_address(address):
             d = self.db.get_txo_addr(txin.prevout.txid.hex(), address)
             v, cb, po, txin.mweb_output_id = d[txin.prevout.out_idx]
@@ -2998,8 +2996,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             raise TransactionPotentiallyDangerousException('Not signing transaction:\n' + sh_danger.get_long_message())
 
         # find out if we are replacing a txbatcher transaction
-        prevout_str = tx.inputs()[0].prevout.to_str() if tx.inputs() else ''
-        batch = self.txbatcher.find_batch_by_prevout(prevout_str)
+        batch = self.txbatcher.find_batch_by_tx(tx)
         # do not sign sweep inputs for a tx that pays outputs not in the batch,
         # e.g. a fee bump of a replacement made by someone else
         if batch and batch.has_only_batch_outputs(tx):
@@ -3930,18 +3927,16 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         name = sweep_info.name
         # outputs = [] will send coins to a change address
         tx = self.make_unsigned_transaction(
+            coins=[],  # must not hold a coin of ours
             inputs=[txin],
             outputs=[],
             fee_policy=FixedFeePolicy(0),
+            spend_ln_reserve=True,  # a sweep
         )
-        try:
-            self.adb.add_transaction(tx)
-        except Exception as e:
-            self.logger.info(f'could not add future tx: {name}. prevout: {prevout} {str(e)}')
-            return
-        self.logger.info(f'added future tx: {name}. prevout: {prevout}')
-        util.trigger_callback('wallet_updated', self)
-        self.adb.set_future_tx(tx.txid(), wanted_height=wanted_height)
+        if self.adb.add_transaction(tx):
+            self.logger.info(f'added future tx: {name}. prevout: {prevout}')
+            util.trigger_callback('wallet_updated', self)
+            self.adb.set_future_tx(tx.txid(), wanted_height=wanted_height)
 
     def export_history_to_file(self, *, fx: Optional['FxThread'], file_path: str, is_csv: bool):
         """Create a file containing the wallet history in either json or csv format, e.g. for bookkeeping."""
@@ -4839,7 +4834,7 @@ class Wallet(object):
             return Multisig_Wallet
         if wallet_type in wallet_constructors:
             return wallet_constructors[wallet_type]
-        raise WalletFileException("Unknown wallet type: " + str(wallet_type))
+        raise WalletFileException(_("Unknown wallet type: {}").format(wallet_type))
 
 
 def create_new_wallet(
