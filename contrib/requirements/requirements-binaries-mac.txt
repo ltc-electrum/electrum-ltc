@@ -1,5 +1,5 @@
 # Qt 6.10 requires macOS 13+, 6.9 still supports macOS 12
-PyQt6<6.10
-PyQt6-Qt6<6.10
+PyQt6<6.11
+PyQt6-Qt6<6.11
 
 cryptography>=2.6
