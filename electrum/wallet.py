@@ -1501,8 +1501,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         header = None
         while header is None:
             await asyncio.sleep(0.1)
-            async with self.network.bhi_lock:
-                header = self.network.blockchain().read_header(height)
+            header = self.network.blockchain().read_header(height)
         return TxMinedInfo(_height=height, timestamp=header.get('timestamp'),
                            txpos=0, header_hash=hash_header(header))
 
