@@ -213,9 +213,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+
       - name: Build macOS binaries
         # the builder VM's PATH: the runner's own starts with Homebrew, which has another python3
-        run: PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin ./contrib/osx/make_osx.sh
+        run: PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH ./contrib/osx/make_osx.sh
 
       - name: List output
         run: ls -lah dist/
