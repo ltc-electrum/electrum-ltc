@@ -102,7 +102,7 @@ fi
 set -x
 
 # create tarball
-tarball="electrum-$VERSION.tar.gz"
+tarball="electrum_ltc-$VERSION.tar.gz"
 if test -f "dist/$tarball"; then
     info "file exists: $tarball"
 else
@@ -110,7 +110,7 @@ else
 fi
 
 # create source-only tarball
-srctarball="electrum-sourceonly-$VERSION.tar.gz"
+srctarball="electrum_ltc-sourceonly-$VERSION.tar.gz"
 if test -f "dist/$srctarball"; then
     info "file exists: $srctarball"
 else
@@ -118,7 +118,7 @@ else
 fi
 
 # appimage
-appimage="electrum-$REV-x86_64.AppImage"
+appimage="electrum-ltc-$REV-x86_64.AppImage"
 if test -f "dist/$appimage"; then
     info "file exists: $appimage"
 else
@@ -127,9 +127,9 @@ fi
 
 
 # windows
-win1="electrum-$REV.exe"
-win2="electrum-$REV-portable.exe"
-win3="electrum-$REV-setup.exe"
+win1="electrum-ltc-$REV.exe"
+win2="electrum-ltc-$REV-portable.exe"
+win3="electrum-ltc-$REV-setup.exe"
 if test -f "dist/$win1"; then
     info "file exists: $win1"
 else
@@ -150,13 +150,13 @@ else
 fi
 
 # android
-apk1="Electrum-$VERSION-armeabi-v7a-release.apk"
-apk2="Electrum-$VERSION-arm64-v8a-release.apk"
-apk3="Electrum-$VERSION-x86_64-release.apk"
+apk1="Electrum-LTC-$VERSION-armeabi-v7a-release.apk"
+apk2="Electrum-LTC-$VERSION-arm64-v8a-release.apk"
+apk3="Electrum-LTC-$VERSION-x86_64-release.apk"
 for arch in armeabi-v7a arm64-v8a x86_64
 do
-    apk="Electrum-$VERSION-$arch-release.apk"
-    apk_unsigned="Electrum-$VERSION-$arch-release-unsigned.apk"
+    apk="Electrum-LTC-$VERSION-$arch-release.apk"
+    apk_unsigned="Electrum-LTC-$VERSION-$arch-release-unsigned.apk"
     if test -f "dist/$apk"; then
         info "file exists: $apk"
     else
@@ -177,8 +177,8 @@ done
 
 # the macos binaries are built on a separate machine.
 # the files that need to be copied over are the codesigned release binaries (regardless of builder role)
-dmg1="electrum-$VERSION-x86_64.dmg"
-dmg2="electrum-$VERSION-arm64.dmg"
+dmg1="electrum-ltc-$VERSION-x86_64.dmg"
+dmg2="electrum-ltc-$VERSION-arm64.dmg"
 for dmg in "$dmg1" "$dmg2"; do
     if ! test -f "dist/$dmg"; then
         if [ ! -z "$RELEASEMANAGER" ] ; then  # RM
