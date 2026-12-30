@@ -1261,7 +1261,7 @@ class Transaction:
         txouts = var_int(len(outputs)).hex() + ''.join(o.serialize_to_network().hex() for o in outputs)
 
         use_segwit_ser_for_estimate_size = estimate_size and self.is_any_segwit(guess_for_address=True)
-        use_segwit_ser_for_actual_use = not estimate_size and self.is_any_segwit()
+        use_segwit_ser_for_actual_use = not estimate_size and (self.is_any_segwit() or self._flag)
         use_segwit_ser = use_segwit_ser_for_estimate_size or use_segwit_ser_for_actual_use
         if include_sigs and not force_legacy and use_segwit_ser:
             marker = '00'
